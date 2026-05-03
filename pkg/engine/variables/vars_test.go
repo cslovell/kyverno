@@ -1258,3 +1258,88 @@ func Test_ReplaceAllVars(t *testing.T) {
 	result = ReplaceAllVars("{{ foo {{foo}} }}", func(s string) string { return "test" })
 	assert.Equal(t, result, "{{ foo test }}")
 }
+
+func Test_APICallWithTemplateVariables(t *testing.T) {
+	// This test validates that template variables in environment variables
+	// within API call data are not evaluated prematurely
+	
+	resourceRaw := []byte(`
+	{
+		"apiVersion": "apps/v1",
+		"kind": "Deployment",
+		"metadata": {
+			"name": "example-app",
+			"namespace": "test-namespace"
+		},
+		"spec": {
+			"replicas": 1,
+			"selector": {
+				"matchLabels": {
+					"app": "example-app"
+				}
+			},
+			"template": {
+				"metadata": {
+					"labels": {
+						"app": "example-app"
+					}
+				},
+				"spec": {
+					"containers": [
+						{
+							"name": "example-app",
+							"image": "nginx:latest",
+							"env": [
+								{
+									"name": "TEMPLATE_URL",
+									"value": "https://example.com/onboarding/{{user_id}}?param={{template_var}}"
+								}
+							]
+						}
+					]
+				}
+			}
+		}
+	}`)
+
+	apiCallRaw := []byte(`
+	{
+		"method": "POST",
+		"data": [
+			{
+				"key": "deployment_info",
+				"value": "{{request.object}}"
+			}
+		],
+		"service": {
+			"url": "http://validator-service/validate"
+		}
+	}`)
+
+	ctx := context.NewContext(jp)
+	assert.NilError(t, context.AddResource(ctx, resourceRaw))
+
+	var apiCall kyvernov1.APICall
+	assert.NilError(t, json.Unmarshal(apiCallRaw, &apiCall))
+
+	// This should substitute the deployment without trying to evaluate {{user_id}} or {{template_var}}
+	result, err := SubstituteAllInType(logr.Discard(), ctx, &apiCall)
+	assert.NilError(t, err)
+
+	// The resulting API call data should contain the template variables unchanged
+	var dataMap map[string]interface{}
+	bytes, err := json.Marshal(result.Data[0].Value)
+	assert.NilError(t, err)
+	assert.NilError(t, json.Unmarshal(bytes, &dataMap))
+
+	// Navigate to the env section
+	deployment := dataMap
+	containers := deployment.(map[string]interface{})["spec"].(map[string]interface{})["template"].(map[string]interface{})["spec"].(map[string]interface{})["containers"].([]interface{})
+	container := containers[0].(map[string]interface{})
+	env := container["env"].([]interface{})
+	envVar := env[0].(map[string]interface{})
+	
+	// Verify that the template variables remain as-is without being evaluated as JMESPath expressions
+	templateUrl := envVar["value"].(string)
+	assert.Equal(t, templateUrl, "https://example.com/onboarding/{{user_id}}?param={{template_var}}")
+}
